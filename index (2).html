@@ -1,0 +1,699 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Netlyric</title>
+<style>
+  :root{
+    --bg:#000; --fg:#e8e8e8; --dim:#6b6b6b; --mid:#bdbdbd; --gold:#ffd54f;
+    --panel:#141414; --line:#2a2a2a; --btn:#1e1e1e; --btn2:#2b2b2b; --danger:#ff8a80;
+    color-scheme: dark;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg);color:var(--fg);
+    font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    display:flex;flex-direction:column;
+    padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+    gap:8px;
+  }
+  #status{text-align:center;color:var(--dim);font-size:.9rem;min-height:1.3em}
+  #song{text-align:center;font-weight:600;font-size:1.15rem;min-height:1.4em}
+  #song small{display:block;color:var(--dim);font-weight:400;font-size:.8rem}
+  #lyrics{
+    flex:1;min-height:0;overflow-y:auto;scroll-behavior:auto;
+    text-align:center;padding:40vh 6px;
+    -webkit-mask-image:linear-gradient(transparent,#000 18%,#000 82%,transparent);
+            mask-image:linear-gradient(transparent,#000 18%,#000 82%,transparent);
+  }
+  #lyrics.plain{padding:12px 6px;-webkit-mask-image:none;mask-image:none}
+  .l{font-size:1.7rem;font-weight:700;line-height:1.25;margin:0 0 .75em;color:var(--mid);
+     transition:color .3s,transform .3s;transform-origin:center}
+  .l.past{color:var(--dim)}
+  .l.now{color:var(--gold);transform:scale(1.08)}
+  #lyrics.plain .l{color:var(--fg);font-size:1.3rem}
+  #hint{margin:auto;color:var(--dim);text-align:center;padding:0 24px}
+  .row{display:flex;gap:8px}
+  button{
+    flex:1;font:inherit;font-size:1rem;padding:14px 8px;border:1px solid var(--line);
+    border-radius:10px;background:var(--btn);color:var(--fg);
+  }
+  button:active{background:var(--btn2)}
+  button.main{background:var(--gold);color:#000;border-color:var(--gold);font-weight:700}
+  button.stop{background:var(--danger);border-color:var(--danger);color:#000;font-weight:700}
+  button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+  details{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+  summary{cursor:pointer;color:var(--mid)}
+  details label{display:block;margin:10px 0 4px;color:var(--mid);font-size:.9rem}
+  details input,details select{width:100%;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:#000;color:var(--fg)}
+  details p{color:var(--dim);font-size:.85rem;margin:8px 0 0}
+  details a{color:var(--gold)}
+</style>
+</head>
+<body>
+  <div id="status">Detenido</div>
+  <div id="song"></div>
+  <div id="lyrics"><div id="hint">Toca <b>Iniciar</b> una vez. Después la app identifica cada canción sola y busca la siguiente cuando termina.</div></div>
+
+  <div class="row">
+    <button id="toggle" class="main">Iniciar</button>
+    <button id="relisten">Re-escuchar</button>
+  </div>
+  <div class="row">
+    <button id="back">Letra −0.5 s</button>
+    <button id="fwd">Letra +0.5 s</button>
+  </div>
+
+  <details id="settings">
+    <summary>Ajustes</summary>
+    <label for="token">Token de AudD</label>
+    <input id="token" type="password" autocomplete="off" placeholder="Pega aquí tu api_token">
+    <label for="every">Uso de consultas a AudD</label>
+    <select id="every">
+      <option value="0">Ahorro: solo al empezar cada canción (recomendado)</option>
+      <option value="mid">Equilibrado: una verificación a mitad de canción</option>
+      <option value="60">Cada 60 s (gasta muchas)</option>
+    </select>
+    <p>En modo Ahorro se usa 1 consulta por canción (unas 20 por hora). El cambio de emisora se detecta en el celular, sin internet. Los 300 intentos gratis rinden unas 15 horas de música.</p>
+    <button id="saveToken" style="margin-top:10px;width:100%">Guardar token</button>
+    <p>Consíguelo gratis en <a href="https://dashboard.audd.io" target="_blank" rel="noopener">dashboard.audd.io</a> (300 consultas gratis durante 14 días). Se guarda solo en este celular.</p>
+  </details>
+
+<script>
+"use strict";
+/*
+  Netlyric (versión web)
+  Flujo: escuchar 10 s -> AudD -> letra en LRCLIB -> vigilar sin internet (volumen y ritmo)
+  -> al terminar la canción o detectar un cambio, volver a identificar.
+*/
+const RATE = 16000;
+const LISTEN_MS = 10000;
+const RECHECK_MS = 8000;
+const CAL_FULL_MS = 12000;   // grabacion de calibracion
+const CAL_SUB_MS = 6000;     // su primera mitad (mismo instante de inicio)
+const IDLE_LIMIT_MS = 10 * 60 * 1000;
+const SILENCE_PEAK = 400 / 32767;
+
+const $ = id => document.getElementById(id);
+const delay = ms => new Promise(r => setTimeout(r, ms));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
+
+let running = false;
+let wakeFlag = false;
+let song = null;
+let lastSong = null;
+let offsetMs = Number(store.get("offset", "0")) || 0;
+let wakeLock = null;
+let tickTimer = null;
+let curIdx = -2;
+
+/* ------------------------------------------------------------------ UI */
+
+function setStatus(s) { $("status").textContent = s; }
+
+function setToggle() {
+  const b = $("toggle");
+  b.textContent = running ? "Detener" : "Iniciar";
+  b.className = running ? "stop" : "main";
+}
+
+function showSong(s) {
+  clearTimeout(tickTimer);
+  curIdx = -2;
+  const box = $("lyrics");
+  const title = $("song");
+  box.textContent = "";
+  box.classList.remove("plain");
+  title.textContent = "";
+  if (!s) {
+    const h = document.createElement("div");
+    h.id = "hint";
+    h.textContent = running ? "La letra aparecerá aquí" : "Toca Iniciar una vez.";
+    box.appendChild(h);
+    box.classList.add("plain");
+    return;
+  }
+  title.textContent = s.artist + " - " + s.title;
+  if (s.found && !s.synced) {
+    const sm = document.createElement("small");
+    sm.textContent = "(letra sin sincronía)";
+    title.appendChild(sm);
+  }
+  s.lines.forEach((ln, i) => {
+    const d = document.createElement("div");
+    d.className = "l";
+    d.id = "l" + i;
+    d.textContent = ln.text;
+    box.appendChild(d);
+  });
+  if (s.synced) { tick(); } else { box.classList.add("plain"); box.scrollTop = 0; }
+}
+
+/* epoch = hora del reloj en que la cancion estaba en el segundo 0. La posicion es simplemente
+   "ahora - epoch", asi que no se acumula ningun desfase mientras suena. */
+function position() {
+  if (!song || song.epoch === undefined) return 0;
+  return Date.now() - song.epoch + offsetMs;
+}
+
+function median(a) {
+  const b = a.slice().sort((x, y) => x - y);
+  return b[Math.floor(b.length / 2)];
+}
+
+/* Semantica del "timecode" de AudD: k = 0 si es la posicion al INICIO del fragmento, 1 si es al FINAL.
+   Se calibra sola (ver calibrate). AudD da segundos enteros (truncados): se suman 0.5 s de media y se
+   toma la mediana de las ultimas 5 mediciones para que la letra no salte. */
+function getK() { const k = parseFloat(store.get("k", "0")); return isNaN(k) ? 0 : Math.max(0, Math.min(1, k)); }
+function clipLen(c) { return c.samples.length / c.rate * 1000; }
+
+function addEpoch(s, clipStart, timecodeMs, lenMs) {
+  const e = clipStart - (timecodeMs + 500 - getK() * lenMs);
+  s.epochs = s.epochs || [];
+  if (s.epochs.length && Math.abs(e - median(s.epochs)) > 3000) s.epochs = [];
+  s.epochs.push(e);
+  if (s.epochs.length > 5) s.epochs.shift();
+  s.epoch = median(s.epochs);
+}
+
+const norm = t => (t || "").toLowerCase().replace(/\(.*?\)|\[.*?\]/g, "")
+  .replace(/[^a-z0-9\u00e0-\u00ff]+/g, " ").trim();
+function sameSong(r, s) {
+  const a = norm(r.artist), b = norm(s.artist);
+  return norm(r.title) === norm(s.title) && (a === b || a.includes(b) || b.includes(a));
+}
+
+/* La letra solo se actualiza al cambiar de linea (nada de animar a cada cuadro). */
+function tick() {
+  clearTimeout(tickTimer);
+  if (!song || !song.synced) return;
+  const pos = position();
+  let n = -1;
+  for (let i = 0; i < song.lines.length; i++) { if (song.lines[i].ms <= pos) n = i; else break; }
+  if (n !== curIdx) {
+    curIdx = n;
+    const box = $("lyrics");
+    song.lines.forEach((_, i) => {
+      const el = $("l" + i);
+      if (el) el.className = "l" + (i === n ? " now" : (i < n ? " past" : ""));
+    });
+    const cur = $("l" + Math.max(n, 0));
+    if (cur) {
+      const top = cur.offsetTop - box.clientHeight / 2 + cur.offsetHeight / 2;
+      box.scrollTo({ top, behavior: "smooth" });
+    }
+  }
+  const next = n + 1 < song.lines.length ? Math.max(80, song.lines[n + 1].ms - pos) : 5000;
+  tickTimer = setTimeout(tick, next);
+}
+
+/* --------------------------------------------------------------- pantalla */
+
+async function keepAwake() {
+  try {
+    if ("wakeLock" in navigator && !wakeLock && document.visibilityState === "visible") {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+  } catch (e) { wakeLock = null; }
+}
+function releaseAwake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") { if (running) keepAwake(); tick(); }
+});
+
+/* --------------------------------------------------------------- audio */
+
+async function capture(ms) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+  });
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try { ctx = new Ctx({ sampleRate: RATE }); } catch (e) { ctx = new Ctx(); }
+  try {
+    await ctx.resume();
+    const rate = ctx.sampleRate;
+    const target = Math.round(rate * ms / 1000);
+    const chunks = [];
+    let total = 0;
+    let firstAt = 0;
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const done = new Promise(res => {
+      proc.onaudioprocess = e => {
+        if (!firstAt) firstAt = Date.now();
+        const d = e.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(d));
+        total += d.length;
+        if (total >= target) res();
+      };
+    });
+    src.connect(proc);
+    proc.connect(ctx.destination);   // necesario para que corra; la salida queda en silencio
+    await Promise.race([done, delay(ms + 2500)]);
+    proc.onaudioprocess = null;
+    try { proc.disconnect(); src.disconnect(); } catch (e) {}
+    const out = new Float32Array(Math.min(total, target));
+    let off = 0;
+    for (const c of chunks) {
+      const n = Math.min(c.length, out.length - off);
+      if (n <= 0) break;
+      out.set(c.subarray(0, n), off);
+      off += n;
+    }
+    let peak = 0;
+    for (let i = 0; i < out.length; i++) { const v = Math.abs(out[i]); if (v > peak) peak = v; }
+    // el primer bloque llega cuando ya se grabaron 4096 muestras: ahi empezo realmente el audio
+    const startWall = firstAt ? firstAt - Math.round(4096 / rate * 1000) : Date.now() - ms;
+    return { samples: out, peak, rate, startWall };
+  } finally {
+    stream.getTracks().forEach(t => t.stop());
+    try { await ctx.close(); } catch (e) {}
+  }
+}
+
+function rms(samples) {
+  if (!samples.length) return 0;
+  let s = 0;
+  for (let i = 0; i < samples.length; i++) s += samples[i] * samples[i];
+  return Math.sqrt(s / samples.length);
+}
+
+function toWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+/* Ritmo (BPM) plegado a 80-160; devuelve 0 si no hay un pulso claro. */
+function estimateBpm(samples, rate) {
+  const hop = Math.round(rate * 0.016);
+  const hopSec = hop / rate;
+  const frames = Math.floor(samples.length / hop);
+  if (frames < 150) return 0;
+  const onset = new Float64Array(frames);
+  let prev = 0;
+  for (let f = 0; f < frames; f++) {
+    let sum = 0;
+    for (let i = 0; i < hop; i++) { const x = samples[f * hop + i] * 32768; sum += x * x; }
+    const e = Math.log(1 + sum / hop);
+    onset[f] = (f > 0 && e > prev) ? e - prev : 0;
+    prev = e;
+  }
+  let mean = 0;
+  for (let f = 0; f < frames; f++) mean += onset[f];
+  mean /= frames;
+  let ac0 = 0;
+  for (let f = 0; f < frames; f++) { onset[f] -= mean; ac0 += onset[f] * onset[f]; }
+  if (ac0 <= 0) return 0;
+  const minLag = Math.round(0.32 / hopSec);   // ~187 BPM
+  const maxLag = Math.round(1.0 / hopSec);    // ~60 BPM
+  let best = 0, bestLag = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let ac = 0;
+    for (let f = lag; f < frames; f++) ac += onset[f] * onset[f - lag];
+    ac /= ac0;
+    if (ac > best) { best = ac; bestLag = lag; }
+  }
+  if (!bestLag || best < 0.12) return 0;
+  let bpm = 60 / (bestLag * hopSec);
+  while (bpm < 80) bpm *= 2;
+  while (bpm >= 160) bpm /= 2;
+  return bpm;
+}
+
+function sameTempo(a, b) {
+  return Math.abs(a - b) / a < 0.08 || Math.abs(a * 2 - b) / b < 0.08 || Math.abs(a / 2 - b) / b < 0.08;
+}
+
+/* ---------------------------------------------------------------- AudD */
+
+function parseTimecode(tc) {
+  if (!tc) return 0;
+  const p = String(tc).split(":").map(x => parseInt(x, 10));
+  if (p.some(isNaN)) return 0;
+  return p.reduce((a, x) => a * 60 + x, 0) * 1000;
+}
+
+async function recognize(blob, token) {
+  const fd = new FormData();
+  fd.append("api_token", token);
+  fd.append("file", blob, "rec.wav");
+  let res;
+  try {
+    res = await fetch("https://api.audd.io/", { method: "POST", body: fd });
+  } catch (e) {
+    throw new Error("No pude conectar con AudD. Revisa internet; si persiste, el navegador puede estar bloqueando la llamada (CORS).");
+  }
+  const o = await res.json();
+  if (o.status !== "success") {
+    throw new Error((o.error && o.error.error_message) || "Error de AudD");
+  }
+  return o.result || null;
+}
+
+/* --------------------------------------------------------------- LRCLIB */
+
+const LRC_LINE = /^((?:\[\d+:\d+(?:[.:]\d+)?\])+)(.*)$/;
+const LRC_TS = /\[(\d+):(\d+)(?:[.:](\d+))?\]/g;
+
+function parseLrc(lrc) {
+  const out = [];
+  for (const raw of lrc.split(/\r?\n/)) {
+    const m = LRC_LINE.exec(raw.trim());
+    if (!m) continue;
+    const text = m[2].trim() || "♪";
+    LRC_TS.lastIndex = 0;
+    let t;
+    while ((t = LRC_TS.exec(m[1])) !== null) {
+      let ms = parseInt(t[1], 10) * 60000 + parseInt(t[2], 10) * 1000;
+      if (t[3]) {
+        const v = parseInt(t[3], 10);
+        ms += t[3].length === 1 ? v * 100 : t[3].length === 2 ? v * 10 : v;
+      }
+      out.push({ ms, text });
+    }
+  }
+  out.sort((a, b) => a.ms - b.ms);
+  return out;
+}
+
+async function getJson(url) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; }
+}
+
+async function fetchLyrics(artist, title) {
+  const s = { title, artist, lines: [], synced: false, found: false, durationSec: 0, anchorWall: 0, anchorPos: 0 };
+  let o = await getJson("https://lrclib.net/api/get?artist_name=" + encodeURIComponent(artist) +
+    "&track_name=" + encodeURIComponent(title));
+  if (!o) {
+    const arr = await getJson("https://lrclib.net/api/search?q=" + encodeURIComponent(artist + " " + title));
+    if (Array.isArray(arr)) {
+      o = arr.find(c => c.syncedLyrics) || arr.find(c => c.plainLyrics) || null;
+    }
+  }
+  if (o) {
+    s.durationSec = Math.round(Number(o.duration) || 0);
+    if (o.syncedLyrics) {
+      s.lines = parseLrc(o.syncedLyrics);
+      s.synced = s.lines.length > 0;
+    }
+    if (!s.lines.length && o.plainLyrics) {
+      s.lines = o.plainLyrics.split(/\r?\n/).map(t => ({ ms: -1, text: t.trim() }));
+    }
+  }
+  s.found = s.lines.length > 0;
+  if (!s.found) s.lines = [{ ms: -1, text: "Letra no encontrada" }];
+  return s;
+}
+
+/* ------------------------------------------------------------ calibracion */
+
+/* Una sola vez (3 canciones): se manda a AudD la grabacion completa y su primera mitad. Las dos
+   empiezan en el mismo instante, asi que la diferencia de sus timecodes revela si AudD cuenta
+   desde el inicio (k=0) o desde el final (k=1) del fragmento. */
+async function calibrate(clip, rFull, token) {
+  try {
+    const sub = clip.samples.subarray(0, Math.round(clip.rate * CAL_SUB_MS / 1000));
+    const r2 = await recognize(toWav(sub, clip.rate), token);
+    if (!r2 || !sameSong(r2, rFull)) return;
+    const lenFull = clipLen(clip), lenSub = CAL_SUB_MS;
+    const d = parseTimecode(rFull.timecode) - parseTimecode(r2.timecode);
+    let arr = [];
+    try { arr = JSON.parse(store.get("calS", "[]")); } catch (e) {}
+    arr.push(d / (lenFull - lenSub));
+    store.set("calS", JSON.stringify(arr));
+    const k = Math.round(Math.max(0, Math.min(1, median(arr))) * 4) / 4;
+    store.set("k", String(k));
+    if (arr.length >= 3) store.set("calDone", "1");
+  } catch (e) { /* si falla, se reintenta con la siguiente cancion */ }
+}
+
+/* ------------------------------------------------------------ vigilancia */
+
+/* Una verificacion con AudD: graba 8 s y compara. */
+async function auddCheck(s, token) {
+  const c = await capture(RECHECK_MS);
+  if (!running) return { st: "stop" };
+  if (c.peak < SILENCE_PEAK) return { st: "silence" };
+  let r;
+  try { r = await recognize(toWav(c.samples, c.rate), token); }
+  catch (e) { setStatus("Verificación: " + e.message); return { st: "error" }; }
+  if (!r) return { st: "miss" };
+  if (sameSong(r, s)) {
+    addEpoch(s, c.startWall, parseTimecode(r.timecode), clipLen(c));
+    curIdx = -2;
+    tick();
+    return { st: "same" };
+  }
+  return { st: "other", pending: { r, clipStart: c.startWall, len: clipLen(c) } };
+}
+
+/* Modo Ahorro/Equilibrado: vigila volumen y ritmo en el celular (sin internet). Devuelve
+   { again, reason, pending }. Las alarmas falsas se aprenden: si una causa disparo y era la misma
+   cancion, esa causa se ignora el resto de la cancion (s.ignore). */
+async function watchLocal(s, clip, token, mid) {
+  s.ignore = s.ignore || {};
+  let baseRms = rms(clip.samples);
+  let baseBpm = estimateBpm(clip.samples, clip.rate);
+  let lastBpmAt = Date.now();
+  let levelMisses = 0, bpmMisses = 0, didMid = false;
+  const durMs = s.durationSec > 0 ? s.durationSec * 1000 : 150000;
+
+  while (running) {
+    const end = Date.now() + 4000;
+    while (running && !wakeFlag && Date.now() < end) await delay(300);
+    if (!running) return { again: false };
+    if (wakeFlag) return { again: true, reason: "wake" };
+    if (position() >= durMs + 1000) return { again: true, reason: "end" };
+
+    if (mid && !didMid && position() >= durMs * 0.5) {          // verificacion unica a mitad
+      didMid = true;
+      const res = await auddCheck(s, token);
+      if (res.st === "stop") return { again: false };
+      if (res.st === "silence") return { again: true, reason: "silence" };
+      if (res.st === "other") return { again: true, reason: "other", pending: res.pending };
+    }
+
+    const doBpm = !s.ignore.bpm && Date.now() - lastBpmAt >= 20000;
+    const c = await capture(doBpm ? 6000 : 500);
+    if (!running) return { again: false };
+    if (c.peak < SILENCE_PEAK) return { again: true, reason: "silence" };
+
+    const r = rms(c.samples);
+    if (!s.ignore.level && baseRms > 0) {
+      const ratio = r / baseRms;
+      if (ratio > 3 || ratio < 0.3) {
+        if (++levelMisses >= 2) return { again: true, reason: "level" };
+      } else {
+        levelMisses = 0;
+        baseRms = baseRms * 0.7 + r * 0.3;
+      }
+    }
+    if (doBpm) {
+      lastBpmAt = Date.now();
+      const b = estimateBpm(c.samples, c.rate);
+      if (b > 0) {
+        if (baseBpm <= 0) baseBpm = b;
+        else if (!sameTempo(baseBpm, b)) { if (++bpmMisses >= 2) return { again: true, reason: "bpm" }; }
+        else bpmMisses = 0;
+      }
+    }
+  }
+  return { again: false };
+}
+
+/* Modo "cada 60 s": verificaciones periodicas con AudD (gasta muchas consultas). */
+async function watchAudd(s, clipStart, every, token) {
+  let nextAt = Math.max(Date.now() + 2000, clipStart + every);
+  let misses = 0;
+  const durMs = s.durationSec > 0 ? s.durationSec * 1000 : 150000;
+  while (running) {
+    while (running && !wakeFlag && Date.now() < nextAt) await delay(300);
+    if (!running) return { again: false };
+    if (wakeFlag) return { again: true, reason: "wake" };
+    if (position() >= durMs + 1000) return { again: true, reason: "end" };
+    const res = await auddCheck(s, token);
+    if (res.st === "stop") return { again: false };
+    if (res.st === "silence") return { again: true, reason: "silence" };
+    if (res.st === "other") return { again: true, reason: "other", pending: res.pending };
+    if (res.st === "miss" && ++misses >= 2) return { again: true, reason: "miss" };
+    if (res.st === "same") misses = 0;
+    nextAt = Date.now() + every;
+  }
+  return { again: false };
+}
+
+async function watch(s, clip, clipStart, token) {
+  const mode = store.get("every", "0");
+  const n = Number(mode);
+  if (n > 0) return watchAudd(s, clipStart, n * 1000, token);
+  if (!clip) {   // venimos de una verificacion: sin muestra base, tomar una breve
+    clip = await capture(RECHECK_MS);
+    if (!running) return { again: false };
+  }
+  return watchLocal(s, clip, token, mode === "mid");
+}
+
+/* ----------------------------------------------------------------- bucle */
+
+async function sleepOrWake(ms) {
+  const end = Date.now() + ms;
+  while (running && !wakeFlag && Date.now() < end) await delay(400);
+}
+
+async function loop() {
+  let lastActivity = Date.now();
+  let misses = 0;
+  let pending = null;
+  let lastReason = "";
+  try {
+    while (running) {
+      const token = $("token").value.trim() || store.get("token", "");
+      if (!token) {
+        setStatus("Falta el token de AudD (abre Ajustes)");
+        $("settings").open = true;
+        running = false;
+        break;
+      }
+      wakeFlag = false;
+
+      if (Date.now() - lastActivity > IDLE_LIMIT_MS) {
+        setStatus("Pausa automática: 10 min sin música");
+        running = false;
+        break;
+      }
+
+      let r, clip = null, clipStart, len;
+      const calibrating = !store.get("calDone", "");
+      if (pending) {                       // la verificacion ya identifico la cancion nueva
+        r = pending.r; clipStart = pending.clipStart; len = pending.len;
+        pending = null;
+      } else {
+        setStatus("Escuchando…");
+        clip = await capture(calibrating ? CAL_FULL_MS : LISTEN_MS);
+        if (!running) break;
+        if (clip.peak < SILENCE_PEAK) {
+          setStatus("Silencio, esperando música…");
+          await sleepOrWake(8000);
+          continue;
+        }
+        clipStart = clip.startWall;
+        len = clipLen(clip);
+        setStatus("Identificando…");
+        try {
+          r = await recognize(toWav(clip.samples, clip.rate), token);
+        } catch (e) {
+          setStatus("Error: " + e.message);
+          await sleepOrWake(30000);
+          continue;
+        }
+        if (!r) {
+          misses++;
+          setStatus("No reconozco la canción, reintento…");
+          // anuncios y locutores: esperar cada vez mas para no gastar consultas
+          await sleepOrWake(Math.min(15000 * misses, 60000));
+          continue;
+        }
+        if (calibrating) await calibrate(clip, r, token);
+      }
+      misses = 0;
+      lastActivity = Date.now();
+
+      const title = r.title || "", artist = r.artist || "";
+      let s;
+      if (lastSong && sameSong(r, lastSong)) {
+        s = lastSong;                       // falsa alarma: misma cancion, sin buscar la letra otra vez
+        if (lastReason === "bpm" || lastReason === "level") {
+          s.ignore = s.ignore || {};
+          s.ignore[lastReason] = true;      // esa causa ya no vuelve a disparar en esta cancion
+        }
+      } else {
+        setStatus("Buscando letra de " + title + "…");
+        s = await fetchLyrics(artist, title);
+        s.epochs = [];
+        s.ignore = {};
+      }
+      addEpoch(s, clipStart, parseTimecode(r.timecode), len);
+      song = s;
+      lastSong = s;
+      showSong(s);
+      setStatus("Sonando: " + artist + " - " + title);
+
+      const res = await watch(s, clip, clipStart, token);
+      lastActivity = Date.now();
+      if (!running) break;
+      lastReason = (res && res.reason) || "";
+      if (res && res.pending) pending = res.pending;
+      setStatus(pending ? "Otra canción detectada…" : "Buscando la siguiente canción…");
+      song = null;
+      showSong(null);
+    }
+  } catch (e) {
+    running = false;
+    const msg = e && e.name === "NotAllowedError"
+      ? "Sin permiso de micrófono: actívalo en Chrome (candado junto a la dirección)"
+      : "Error: " + (e && e.message ? e.message : e);
+    setStatus(msg);
+  }
+  running = false;
+  song = null;
+  releaseAwake();
+  setToggle();
+  showSong(null);
+}
+
+/* -------------------------------------------------------------- botones */
+
+$("toggle").addEventListener("click", () => {
+  if (running) {
+    running = false;
+    setStatus("Deteniendo…");
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus("Este navegador no permite usar el micrófono aquí. Abre la página con https://");
+    return;
+  }
+  running = true;
+  setToggle();
+  showSong(null);
+  keepAwake();
+  loop();
+});
+$("relisten").addEventListener("click", () => { wakeFlag = true; });
+$("back").addEventListener("click", () => { offsetMs -= 500; store.set("offset", String(offsetMs)); curIdx = -2; tick(); });
+$("fwd").addEventListener("click", () => { offsetMs += 500; store.set("offset", String(offsetMs)); curIdx = -2; tick(); });
+$("saveToken").addEventListener("click", () => {
+  store.set("token", $("token").value.trim());
+  setStatus("Token guardado");
+  $("settings").open = false;
+});
+$("token").value = store.get("token", "");
+$("every").value = store.get("every", "0");
+$("every").addEventListener("change", () => store.set("every", $("every").value));
+if (!$("token").value) $("settings").open = true;
+setToggle();
+</script>
+</body>
+</html>
